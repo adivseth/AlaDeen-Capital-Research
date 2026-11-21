@@ -8,8 +8,11 @@ from typing import Any
 
 
 class EventLog:
-    def __init__(self):
-        self._events: list[dict[str, Any]] = []
+    def __init__(self, history: list[dict[str, Any]] | None = None):
+        """``history`` carries the events of the earlier attempt into a resumed research, so the dashboard's wire
+        keeps its whole story instead of starting again. It is renumbered to stay in sequence with new events, and
+        the log stays open (a closing event in the history, such as the pause, does not close the new run)."""
+        self._events: list[dict[str, Any]] = [{**e, "seq": i} for i, e in enumerate(history or [])]
         self._cond = threading.Condition()
         self.closed = False
 

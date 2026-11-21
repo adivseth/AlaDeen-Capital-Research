@@ -60,7 +60,7 @@ class RunManager:
             if rec["status"] != "error":
                 raise ValueError("Only a failed research can be tried again")
             self.store.update(run_id, status="running", error=None, finished_at=None, seconds=None)
-            ev = EventLog()
+            ev = EventLog(self._history(run_id, rec))
             self.live[run_id] = ev
         self._spawn(run_id, self.config(), rec["ticker"], date.fromisoformat(rec["as_of"]), bool(rec["demo"]),
                     Path(rec["out_dir"]), ev, resume=True)
@@ -79,11 +79,23 @@ class RunManager:
             if not rec["demo"]:
                 remember_rulings(self.config(), rec["ticker"], saved.get("rulings", {}), run_id, rec["as_of"])
             self.store.update(run_id, status="running", error=None, finished_at=None, seconds=None, headline=None)
-            ev = EventLog()
+            ev = EventLog(self._history(run_id, rec))
             self.live[run_id] = ev
         self._spawn(run_id, self.config(), rec["ticker"], date.fromisoformat(rec["as_of"]), bool(rec["demo"]),
                     Path(rec["out_dir"]), ev, resume=True)
         return run_id
+
+    def _history(self, run_id: str, rec: dict) -> list[dict]:
+        """What the wire already shows for this research: the live log if the server still holds it, else the
+        event log saved when the earlier attempt stopped. A resumed research starts from it, not from nothing."""
+        live = self.live.get(run_id)
+        if live is not None:
+            return live.all()
+        p = Path(rec["out_dir"]) / "events.json"
+        try:
+            return json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
+        except (OSError, ValueError):
+            return []
 
     def _spawn(self, run_id, cfg, ticker, day, demo, out_dir: Path, ev: EventLog, resume: bool = False) -> None:
         threading.Thread(target=self._run, args=(run_id, cfg, ticker, day, demo, out_dir, ev, resume), daemon=True,

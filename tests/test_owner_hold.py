@@ -177,6 +177,59 @@ def test_dashboard_pause_and_resolve(tmp_path, monkeypatch):
     assert client.post(f"/api/runs/{run_id}/resolve", json={"rulings": {}}).status_code == 409
 
 
+def test_the_wire_keeps_its_history_across_the_pause_and_the_ruling(tmp_path, monkeypatch):
+    """The wire is the run's event log. Pausing on a conflict and resuming on the owner's ruling must continue it,
+    not start an empty one: the entries from before the pause stay, in order."""
+    import time
+
+    from fastapi.testclient import TestClient
+
+    import aladeen.demo as demo_mod
+    from aladeen.server.app import create_app
+
+    monkeypatch.setattr(demo_mod, "demo_runner", lambda delay=0.0: Recorder())
+    client = TestClient(create_app(str(tmp_path / "home")))
+
+    def settle(run_id):
+        for _ in range(200):
+            rec = client.get(f"/api/runs/{run_id}").json()
+            if rec["status"] != "running":
+                return rec
+            time.sleep(0.1)
+        raise AssertionError("still running")
+
+    def wire(run_id):
+        return client.get(f"/api/runs/{run_id}/events", params={"since": 0, "wait": 0}).json()["events"]
+
+    run_id = client.post("/api/research", json={"demo": True}).json()["id"]
+    [q] = settle(run_id)["hold"]["questions"]
+    before = wire(run_id)
+    assert before[-1]["type"] == "hold" and len(before) > 3
+
+    client.post(f"/api/runs/{run_id}/resolve", json={"rulings": {q["id"]: {"ruling": "Revised deck wins."}}})
+    assert settle(run_id)["status"] == "done"
+    after = wire(run_id)
+
+    def strip(events):
+        return [{k: v for k, v in e.items() if k != "seq"} for e in events]
+
+    assert strip(after[: len(before)]) == strip(before)  # everything from before the pause is still there
+    assert len(after) > len(before) and after[-1]["type"] == "done"
+    assert [e["seq"] for e in after] == list(range(len(after)))  # one unbroken sequence
+
+
+def test_event_log_can_continue_an_earlier_one():
+    first = EventLog()
+    first.log("cio", "one")
+    first.emit("hold", text="paused")
+    assert first.closed
+    again = EventLog(first.all())
+    assert not again.closed  # the earlier pause does not close the resumed run
+    again.log("cio", "two")
+    assert [(e["seq"], e.get("text")) for e in again.all()] == [(0, "one"), (1, "paused"), (2, "two")]
+    assert [e["seq"] for e in first.all()] == [0, 1]  # the earlier log is untouched
+
+
 BETA = "Market sensitivity: the snapshot beta is 0.58 from two years of weekly data; a separate input is 0.72."
 BETA_AGAIN = "Cost of equity: beta input 0.72 has no documented basis versus the regression's 0.58."
 PHASE3 = "Fuel-cell Phase 3 commissioning: the August call and the revised deck give different quarters."
