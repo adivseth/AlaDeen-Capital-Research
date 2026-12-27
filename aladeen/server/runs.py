@@ -66,16 +66,17 @@ class RunManager:
                     Path(rec["out_dir"]), ev, resume=True)
         return run_id
 
-    def resolve(self, run_id: str, rulings: dict[str, dict], publish_draft: bool = False) -> str:
+    def resolve(self, run_id: str, rulings: dict[str, dict], publish_draft: bool = False, auto: bool = False) -> str:
         """Record the owner's rulings on a paused research and continue it. Finished work is reused; the agents
-        from the valuation onward read the rulings as settled facts."""
+        from the valuation onward read the rulings as settled facts. With ``auto`` the evidence desk settles every
+        question the owner left open."""
         with self._lock:
             rec = self.store.get(run_id)
             if not rec:
                 raise KeyError(run_id)
             if rec["status"] != "awaiting":
                 raise ValueError("This research is not waiting for your ruling")
-            saved = record_rulings(rec["out_dir"], rulings, publish_draft=publish_draft)  # ValueError: no change
+            saved = record_rulings(rec["out_dir"], rulings, publish_draft=publish_draft, auto=auto)  # ValueError: no change
             if not rec["demo"]:
                 remember_rulings(self.config(), rec["ticker"], saved.get("rulings", {}), run_id, rec["as_of"])
             self.store.update(run_id, status="running", error=None, finished_at=None, seconds=None, headline=None)

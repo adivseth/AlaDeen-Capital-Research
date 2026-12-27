@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from aladeen.config import DEFAULT_CONFIG
 from aladeen.demo import DEMO_DATE, demo_responder, synthetic_factpack
 from aladeen.firm.events import EventLog
 from aladeen.firm.orchestrator import QUESTIONS_FILE, ResearchRun, open_questions, record_rulings
@@ -27,6 +28,13 @@ class Recorder(OfflineRunner):
             return out
 
         super().__init__(responder)
+
+
+@pytest.fixture(autouse=True)
+def ask_the_owner(cfg, monkeypatch):
+    """This file is about the pause, which is one of the conflict policies (the default is "auto")."""
+    monkeypatch.setitem(DEFAULT_CONFIG, "conflict_policy", "ask")
+    cfg["conflict_policy"] = "ask"
 
 
 def run(cfg, tmp_path, runner, fp=None, resume=False, events=None):
@@ -123,8 +131,8 @@ def test_owner_can_publish_the_draft_instead(cfg, tmp_path):
     assert CONFLICT in state["draft_reason"] and not state.get("call_id")
 
 
-def test_holding_can_be_switched_off(cfg, tmp_path):
-    cfg.update(run_council=False, hold_for_owner=False)
+def test_conflicts_can_publish_a_draft_straight_away(cfg, tmp_path):
+    cfg.update(run_council=False, conflict_policy="draft")
     state = run(cfg, tmp_path, Recorder())
     assert "held" not in state and state["report_status"] == "draft"
     assert not (tmp_path / QUESTIONS_FILE).exists()

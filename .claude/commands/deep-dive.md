@@ -29,6 +29,7 @@ Haiku are the workers.
 2. Use the connectors that are present (INDmoney, Alpha Vantage, Firecrawl / Exa, Google Sheets call log) as
    described in `CLAUDE.md`, and web search for analyst coverage, sector news and events. Name the source of every
    figure; mark anything that cannot be verified as "not found".
+   Do not pause to ask about conflicting or missing data: settle it as `CLAUDE.md` says and disclose it.
 3. Use the `equity-valuation-research` skill for the valuation and the relevant financial-analysis / equity-research
    plugins where available.
 4. Before the rating: bull vs bear debate, risk review (aggressive / neutral / conservative) and a kill fact. The

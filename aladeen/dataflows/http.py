@@ -46,6 +46,10 @@ class Http:
                 if r.status_code == 429:
                     time.sleep(2 * (attempt + 1))
                     continue
+                if r.status_code >= 500:  # the site is having a moment: try again before giving up
+                    last_err = DataUnavailable(f"HTTP {r.status_code}")
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
                 if r.status_code >= 400:
                     raise DataUnavailable(f"HTTP {r.status_code} for {url}")
                 data = r.content if binary else r.text

@@ -38,6 +38,10 @@ Outside Claude, the app uses its own optional backups instead (Settings → Back
 
 - Never do arithmetic in prose. Every figure comes from the fact pack or the valuation engine. If you need a
   new calculation, write Python that reads `factpack.json` and run it.
+- Do not stop to ask the user about a data conflict or a missing source. Settle it from the best source available
+  (annual report, then exchange filing, then company call or presentation; web pages never settle a fact). If none
+  decides, take the reading less favourable to the investment case. List each such point in the report with its basis
+  and source, and never call a prudent assumption verified.
 - Flag governance issues prominently. Treat Screener ratios with suspicion where reconciliation fails.
 - The rating must follow the bands: BUY > 15%, HOLD 0–15%, SELL < 0% expected 12-month total return.
 - Before the final rating: bull vs bear debate, the risk office (aggressive / neutral / conservative), and a kill fact. Then run the
@@ -52,7 +56,7 @@ See [docs/architecture.md](docs/architecture.md).
 |---|---|
 | `aladeen/dataflows/` | Screener.in parser, Yahoo prices, Google News, BSE documents, logo, `FactPack` |
 | `aladeen/quant/` | Statements, reconciliation, technicals, charts, valuation engine, number audit |
-| `aladeen/firm/` | The firm: roster, prompts (house rules), schemas, staff, CIO orchestrator (`ResearchRun`), event log |
+| `aladeen/firm/` | The firm: roster, prompts (house rules), schemas, staff, evidence desk (settles conflicts), CIO orchestrator (`ResearchRun`), event log |
 | `aladeen/server/` | FastAPI dashboard API, run manager, SQLite research archive |
 | `aladeen/web/` | Dashboard single-page app (HTML/CSS/JS, no build step) |
 | `aladeen/calllog/` | Call log (CSV or Google Sheets) and scoring |

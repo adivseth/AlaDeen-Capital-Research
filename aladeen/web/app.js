@@ -422,6 +422,7 @@ function showHold(rec) {
     ${hold.synthesis ? `<details class="qctx"><summary>What the CIO has so far</summary><p>${esc(hold.synthesis)}</p><a href="#" id="seememos">Read the desk memos in Working papers →</a></details>` : ""}
     <form id="holdform" novalidate>${hold.questions.map(card).join("")}
       <div class="hold-acts"><button class="btn primary" type="submit" id="holdgo">Continue the research</button>
+      <button class="btn" type="button" id="holdauto" title="The firm settles every conflict you leave open, from the best evidence it can reach, else on prudence">Let the firm decide</button>
       <button class="btn ghost" type="button" id="holddraft" title="Skip the ruling: publish the desk work as a draft, with no rating and no call logged">Publish as draft instead</button>
       <span class="small muted" id="holdmsg"></span></div>
     </form></div>`;
@@ -434,26 +435,27 @@ function showHold(rec) {
   }));
   const ctx = $("#seememos");
   if (ctx) ctx.onclick = (ev) => { ev.preventDefault(); showTab("file", rec); };
-  const send = async (draft) => {
+  const send = async (draft, auto = false) => {
+    const partial = draft || auto;
     const rulings = {};
     let missing = null;
     $$("fieldset.q", b).forEach((f) => {
       f.classList.remove("bad");
       if (f.dataset.kind === "data") {
         const v = $("[name=value]", f).value.trim();
-        if (!draft && (v === "" || isNaN(Number(v)))) { missing = missing || f; f.classList.add("bad"); }
+        if (!partial && (v === "" || isNaN(Number(v)))) { missing = missing || f; f.classList.add("bad"); }
         if (v !== "" && !isNaN(Number(v))) rulings[f.dataset.id] = { value: Number(v), ruling: $("[name=note]", f).value.trim() };
       } else {
         const t = $("[name=ruling]", f).value.trim();
-        if (!draft && !t) { missing = missing || f; f.classList.add("bad"); }
+        if (!partial && !t) { missing = missing || f; f.classList.add("bad"); }
         if (t) rulings[f.dataset.id] = { ruling: t };
       }
     });
     if (missing) { $("#holdmsg").textContent = "Rule on every conflict first."; $("input,textarea", missing).focus(); return; }
     $$("#holdform button").forEach((x) => (x.disabled = true));
     try {
-      await api("/api/runs/" + encodeURIComponent(rec.id) + "/resolve", { method: "POST", body: JSON.stringify({ rulings, publish_draft: draft }) });
-      toast(draft ? "Publishing the desk work as a draft…" : "Ruling filed. The firm is continuing…");
+      await api("/api/runs/" + encodeURIComponent(rec.id) + "/resolve", { method: "POST", body: JSON.stringify({ rulings, publish_draft: draft, auto }) });
+      toast(draft ? "Publishing the desk work as a draft…" : auto ? "The firm is settling the open conflicts…" : "Ruling filed. The firm is continuing…");
       await renderRun(rec.id);
     } catch (e) {
       $$("#holdform button").forEach((x) => (x.disabled = false));
@@ -461,6 +463,7 @@ function showHold(rec) {
     }
   };
   $("#holdform").onsubmit = (ev) => { ev.preventDefault(); send(false); };
+  $("#holdauto").onclick = () => send(false, true);
   const dbtn = $("#holddraft");
   dbtn.onclick = () => {
     if (dbtn.dataset.sure) return send(true);
@@ -655,7 +658,8 @@ async function renderSettings() {
     <label class="f">Research desks the CIO can brief</label><div class="desk-check" style="margin-bottom:16px">${desks}</div>
     <div class="row3"><div class="field"><label class="f">CIO revision rounds</label><input id="cio_revision_rounds" type="number" min="0" max="3" value="${v.cio_revision_rounds}"><div class="hint">How many times the CIO may send memos back.</div></div>
     <div class="field"><label class="f">Debate rebuttal rounds</label><input id="max_debate_rounds" type="number" min="0" max="4" value="${v.max_debate_rounds}"></div>
-    <div class="field"><label class="f">&nbsp;</label><label class="switch"><input type="checkbox" id="run_council" ${v.run_council ? "checked" : ""}> Independent council review</label><label class="switch" style="margin-top:8px"><input type="checkbox" id="council_followup" ${v.council_followup ? "checked" : ""}> Fix the council's gaps before publishing</label><label class="switch" style="margin-top:8px" title="Off: conflicting evidence publishes the desk work as a draft straight away"><input type="checkbox" id="hold_for_owner" ${v.hold_for_owner ? "checked" : ""}> Pause for my ruling on conflicting evidence</label><label class="switch" style="margin-top:8px"><input type="checkbox" id="log_calls" ${v.log_calls ? "checked" : ""}> Add calls to the call log</label></div></div>
+    <div class="field"><label class="f">&nbsp;</label><label class="switch"><input type="checkbox" id="run_council" ${v.run_council ? "checked" : ""}> Independent council review</label><label class="switch" style="margin-top:8px"><input type="checkbox" id="council_followup" ${v.council_followup ? "checked" : ""}> Fix the council's gaps before publishing</label><label class="switch" style="margin-top:8px"><input type="checkbox" id="log_calls" ${v.log_calls ? "checked" : ""}> Add calls to the call log</label></div></div>
+    <div class="field"><label class="f" for="conflict_policy">When sources conflict</label><select id="conflict_policy">${[["auto", "Settle it from the best source, else prudently, and carry on"], ["ask", "Pause and wait for my ruling"], ["draft", "Publish a draft without a rating"]].map(([k, t]) => `<option value="${k}" ${v.conflict_policy === k ? "selected" : ""}>${t}</option>`).join("")}</select><div class="hint">Every position the firm takes on its own is listed in the report with its basis and source.</div></div>
   </section>
   <section class="card" id="s-data">${sec(5, "Data")}
     <div class="row3"><div class="field"><label class="switch"><input type="checkbox" id="fetch_documents" ${v.fetch_documents ? "checked" : ""}> Read annual reports &amp; concall transcripts</label></div>
@@ -725,7 +729,7 @@ async function renderSettings() {
       desks: $$("[data-desk]").filter((c) => c.checked).map((c) => c.dataset.desk),
       cio_revision_rounds: num("cio_revision_rounds"), max_debate_rounds: num("max_debate_rounds"),
       run_council: $("#run_council").checked, log_calls: $("#log_calls").checked,
-      council_followup: $("#council_followup").checked, hold_for_owner: $("#hold_for_owner").checked, research_brief: $("#research_brief").value,
+      council_followup: $("#council_followup").checked, conflict_policy: $("#conflict_policy").value, research_brief: $("#research_brief").value,
       fetch_documents: $("#fetch_documents").checked, document_mode: $("#document_mode").value,
       news_lookback_days: num("news_lookback_days"), max_annual_reports: num("max_annual_reports"), max_concall_transcripts: num("max_concall_transcripts"),
       firm_name: $("#firm_name").value, analyst_name: $("#analyst_name").value, port: num("port"), open_browser: $("#open_browser").checked,

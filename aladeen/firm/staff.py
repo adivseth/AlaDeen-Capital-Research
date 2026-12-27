@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from aladeen.dataflows.factpack import FactPack
 from aladeen.firm import context as cx
+from aladeen.firm.evidence import BASIS_LABELS
 from aladeen.firm.prompts import COUNCIL_ADVISORS, system_for
 from aladeen.firm.roster import TITLES
 from aladeen.firm.schemas import (
@@ -47,7 +48,18 @@ def _excerpt(fp: FactPack, kind: str, keys: tuple[str, ...], budget: int) -> str
     return "\n\n".join(out) if out else "_no matching document pages available_"
 
 
-def _filings_material(runner: Runner, cfg: dict, fp: FactPack) -> str:
+def _filings_material(runner: Runner, cfg: dict, fp: FactPack, cache: dict | None = None) -> str:
+    """In full mode every page is read by the quick model once per research: ``cache`` keeps that digest, so a memo
+    sent back for revision does not pay for the reading again."""
+    if cache is not None and "filings" in cache:
+        return cache["filings"]
+    out = _read_filings(runner, cfg, fp)
+    if cache is not None:
+        cache["filings"] = out
+    return out
+
+
+def _read_filings(runner: Runner, cfg: dict, fp: FactPack) -> str:
     docs = [d for d in fp.documents if not d.get("error") and d.get("text")]
     if not docs:
         return "_No annual report or concall text could be read for this run._\n" + cx.documents_index_md(fp)
@@ -77,7 +89,7 @@ def _filings_material(runner: Runner, cfg: dict, fp: FactPack) -> str:
     return "\n\n".join(summaries)
 
 
-def desk_material(desk: str, runner: Runner, cfg: dict, fp: FactPack, q: dict) -> str:
+def desk_material(desk: str, runner: Runner, cfg: dict, fp: FactPack, q: dict, cache: dict | None = None) -> str:
     if desk == "fundamentals":
         parts = [cx.company_md(fp), cx.market_md(q), cx.financials_md(q), cx.reconciliation_md(q),
                  cx.corporate_actions_md(fp), cx.warnings_md(fp)]
@@ -96,7 +108,7 @@ def desk_material(desk: str, runner: Runner, cfg: dict, fp: FactPack, q: dict) -
         parts = [cx.company_md(fp), cx.market_md(q), cx.news_md(fp), cx.short_term_md(q, fp),
                  cx.corporate_actions_md(fp), cx.web_md(fp, "analysts"), cx.web_md(fp, "history")]
     elif desk == "filings":
-        parts = [cx.company_md(fp), cx.financials_md(q, 5), _filings_material(runner, cfg, fp)]
+        parts = [cx.company_md(fp), cx.financials_md(q, 5), _filings_material(runner, cfg, fp, cache)]
     else:
         raise ValueError(f"Unknown desk {desk!r}")
     return "\n\n".join(parts)
@@ -123,8 +135,28 @@ def rulings_md(rulings: list[dict]) -> str:
              "settled fact; do not reopen it. Where a desk memo says otherwise, the ruling prevails. Do not list "
              "any of these again as an unresolved conflict, in any wording or from any other source."]
     for r in rulings:
-        value = f" Figure to use: {r['value']:g} {r.get('unit') or ''}.".rstrip() if r.get("value") is not None else ""
+        value = f" Figure to use: {r['value']:.12g} {r.get('unit') or ''}.".rstrip() if r.get("value") is not None else ""
         lines.append(f"- Conflict: {r['question']}\n  Ruling: {r.get('ruling') or 'Use the figure below.'}{value}")
+    return "\n".join(lines)
+
+
+def positions_md(positions: list[dict]) -> str:
+    """The evidence desk's positions on conflicts nobody ruled on. Empty when there are none."""
+    if not positions:
+        return ""
+    lines = ["## The firm's working positions on conflicting evidence",
+             "The sources conflict on these points. The evidence desk weighed the best sources it could reach and took "
+             "the positions below; where the evidence does not settle a point it took the prudent side. Work from "
+             "these positions. Do not list them again as unresolved conflicts, in any wording. Never call a position "
+             "marked 'prudent assumption' verified: where a conclusion rests on one, say so."]
+    for r in positions:
+        lines.append(f"- Conflict: {r['question']}\n  Working position ({BASIS_LABELS[r['basis']]}): {r['ruling']}")
+        if r.get("value") is not None:
+            lines.append(f"  Figure to use: {r['value']:.12g} {r.get('unit') or ''}".rstrip())
+        if r.get("quote"):
+            lines.append(f"  Evidence: \"{r['quote']}\" [{r['source']}]")
+        if r["basis"] == "prudent_assumption" and r.get("would_settle_it"):
+            lines.append(f"  Would settle it: {r['would_settle_it']}")
     return "\n".join(lines)
 
 
@@ -141,7 +173,7 @@ new (null): it is better to ask the owner twice than to drop a real conflict. Re
 def match_conflicts(runner: Runner, cfg: dict, conflicts: list[str], rulings: list[dict]) -> list[dict]:
     """For each new conflict: the ruling that already settles it, or the earlier new conflict it repeats."""
     ruled = "\n".join(f"- id {r['id']}: {r['question']} | Ruling: {r.get('ruling') or ''}"
-                      + (f" | Figure: {r['value']:g}" if r.get("value") is not None else "") for r in rulings)
+                      + (f" | Figure: {r['value']:.12g}" if r.get("value") is not None else "") for r in rulings)
     new = "\n".join(f"{i}. {c}" for i, c in enumerate(conflicts))
     user = f"## Conflicts the owner has already ruled on\n{ruled or '_none_'}\n\n## New conflicts\n{new}"
     out = runner.structured(CONFLICT_CLERK, user, ConflictMatches, tier="quick", name="conflict_match")
@@ -175,8 +207,8 @@ def cio_mandate(runner: Runner, cfg: dict, fp: FactPack, q: dict, prior_md: str)
 
 def write_memo(desk: str, runner: Runner, cfg: dict, fp: FactPack, q: dict, mandate: ResearchMandate,
                revision_notes: str | None = None, previous: str | None = None,
-               peer_memos: dict[str, str] | None = None) -> tuple[str, str]:
-    material = desk_material(desk, runner, cfg, fp, q)
+               peer_memos: dict[str, str] | None = None, cache: dict | None = None) -> tuple[str, str]:
+    material = desk_material(desk, runner, cfg, fp, q, cache)
     brief = next((b.focus for b in mandate.briefs if b.desk == desk), "")
     head = [brief_md(cfg), f"## CIO brief for you\n{brief}",
             "## CIO's key questions\n" + "\n".join(f"- {x}" for x in mandate.key_questions)]
@@ -320,3 +352,16 @@ def council_review(runner: Runner, cfg: dict, report_summary: str, on_step=lambd
                                 name="council_chair")
     return {"advisors": responses, "anonymised_order": dict(zip(letters, order, strict=True)),
             "reviews": reviews, "verdict": verdict.model_dump()}
+
+
+def council_closing(runner: Runner, cfg: dict, council: dict, report_summary: str) -> CouncilVerdict:
+    """The chair looks once more after the council's own conflicts were settled and the call was re-signed. The five
+    opinions stand: only what the settlement changed is judged again."""
+    user = (f"The report was revised after your verdict: the evidence desk settled the conflicts you raised and the CIO "
+            f"signed again. Give your verdict on the revised report. A conflict settled on a disclosed prudent "
+            f"assumption is handled; it does not make the report incomplete by itself. Any other gap that would change "
+            f"the call still does.\n\n## The revised report\n{report_summary}\n\n## The advisors' opinions on the first "
+            "version\n" + "\n\n".join(f"**{n}:**\n{t}" for n, t in council["advisors"].items())
+            + "\n\n## Your first verdict\n" + json.dumps(council["verdict"], indent=1))
+    return runner.structured(system_for("council_chair", cfg), user, CouncilVerdict, tier="deep",
+                             name="council_chair_closing")

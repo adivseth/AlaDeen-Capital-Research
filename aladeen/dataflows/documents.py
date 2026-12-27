@@ -10,7 +10,10 @@ the filings analyst then reads the document in chunks.
 from __future__ import annotations
 
 import io
+import json
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from aladeen.dataflows.authority import filed_rows
@@ -62,6 +65,25 @@ def extract_pages(pdf_bytes: bytes) -> list[str]:
     return pages
 
 
+PAGES_TTL = 180 * 86400  # a filing does not change once it is on the exchange
+WORKERS = 4  # downloads at once: quick, and still polite to the exchange
+
+
+def pdf_pages(http: Http, url: str) -> list[str]:
+    """The text of every page of a filing. Kept on disk after the first read, so the next research, a retry or the
+    evidence desk does not download and parse the same PDF again."""
+    cached = getattr(http, "_cache_path", lambda *_: None)(url, ".pages.json")
+    if cached and cached.exists() and time.time() - cached.stat().st_mtime < PAGES_TTL:
+        try:
+            return json.loads(cached.read_text(encoding="utf-8"))
+        except ValueError:
+            pass  # half-written: read the filing again
+    pages = extract_pages(http.get(url, binary=True))
+    if cached and any(p.strip() for p in pages):
+        cached.write_text(json.dumps(pages), encoding="utf-8")
+    return pages
+
+
 def score_page(text: str) -> int:
     low = text.lower()
     return sum(w for k, w in ANNUAL_REPORT_KEYWORDS.items() if k in low)
@@ -88,7 +110,7 @@ def load_document(http: Http, kind: str, title: str, url: str, period: str | Non
     """``fallback(url) -> (text, source)`` is tried when the direct download fails (e.g. BSE blocks it)."""
     doc = Document(kind=kind, title=title, url=url, period=period)
     try:
-        pages = extract_pages(http.get(url, binary=True))
+        pages = pdf_pages(http, url)
     except Exception as e:
         if fallback is None:
             doc.error = str(e)
@@ -134,22 +156,22 @@ def _call_title(kind: str, c: dict, url: str) -> str:
 
 def collect(http: Http, documents: dict, max_annual: int, max_concalls: int, mode: str,
             budget: int, fallback=None, max_presentations: int = 2) -> list[Document]:
-    out: list[Document] = []
+    jobs: list[tuple] = []
     ars = sorted(documents.get("annual_reports", []), key=lambda d: d.get("year") or 0, reverse=True)
     for ar in ars[:max_annual]:
-        out.append(load_document(http, "annual_report", ar["title"], ar["url"],
-                                 str(ar.get("year")), mode, budget, fallback))
+        jobs.append(("annual_report", ar["title"], ar["url"], str(ar.get("year")), mode))
     concalls = documents.get("concalls", [])
     calls = [c for c in concalls if c.get("transcript")]
     for c in calls[:max_concalls]:
-        out.append(load_document(http, "concall", _call_title("Concall transcript", c, c["transcript"]),
-                                 c["transcript"], c.get("period"), mode, budget, fallback))
+        jobs.append(("concall", _call_title("Concall transcript", c, c["transcript"]), c["transcript"],
+                     c.get("period"), mode))
     # Investor presentations of the latest quarters: often the only document for the newest results.
     decks = [c for c in concalls if c.get("ppt")][:max_presentations]
     for c in decks:
-        out.append(load_document(http, "presentation", _call_title("Investor presentation", c, c["ppt"]),
-                                 c["ppt"], c.get("period"), "full", budget, fallback))
-    return out
+        jobs.append(("presentation", _call_title("Investor presentation", c, c["ppt"]), c["ppt"], c.get("period"),
+                     "full"))
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:  # map keeps the order of the list
+        return list(ex.map(lambda j: load_document(http, *j, budget, fallback), jobs))
 
 
 def latest_call_gap(documents: dict) -> str | None:
@@ -166,11 +188,11 @@ def latest_call_gap(documents: dict) -> str | None:
 def read_announcements(http: Http, announcements: list[dict], limit: int, chars: int, fallback=None) -> int:
     """Adds ``text`` (up to ``chars``) to the newest ``limit`` exchange announcements. Returns how many were read."""
     n = 0
-    for a in announcements[:limit]:
-        if not a.get("url") or a.get("text"):
-            continue
-        d = load_document(http, "announcement", a.get("title", ""), a["url"], a.get("date"), "full", chars,
-                          fallback)
+    todo = [a for a in announcements[:limit] if a.get("url") and not a.get("text")]
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        docs = list(ex.map(lambda a: load_document(http, "announcement", a.get("title", ""), a["url"], a.get("date"),
+                                                   "full", chars, fallback), todo))
+    for a, d in zip(todo, docs, strict=True):
         if not d.error and d.text.strip():
             a["text"] = re.sub(r"\[page \d+\]\n", "", d.text)[:chars]
             n += 1

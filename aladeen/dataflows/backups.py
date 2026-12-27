@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 import pandas as pd
@@ -99,14 +100,17 @@ def web_research(name: str, cfg: dict) -> list[dict]:
     k = key(cfg, "exa")
     if not k:
         return []
-    out = []
-    for topic, q in WEB_TOPICS.items():
+
+    def search(topic: str) -> list[dict]:
         try:
-            out += [{"topic": topic, **x} for x in exa_search(q.format(name=name), k, n=cfg.get("web_results", 6),
-                                                               chars=cfg.get("web_text_chars", 4000))]
+            return [{"topic": topic, **x} for x in exa_search(
+                WEB_TOPICS[topic].format(name=name), k, n=cfg.get("web_results", 6),
+                chars=cfg.get("web_text_chars", 4000))]
         except (DataUnavailable, requests.RequestException, ValueError):
-            continue  # a failed topic is reported as missing by the desk that needed it
-    return out
+            return []  # a failed topic is reported as missing by the desk that needed it
+
+    with ThreadPoolExecutor(max_workers=len(WEB_TOPICS)) as ex:
+        return [x for found in ex.map(search, WEB_TOPICS) for x in found]
 
 
 def document_text(url: str, cfg: dict) -> tuple[str, str]:

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **The research no longer stops to ask.** Conflicting evidence is settled by a new evidence desk: from a filing whose
+  words (and figure, unit and range) are checked by code, else on the prudent reading. Every position is shown at the
+  top of the report with its basis and source. New setting `conflict_policy` (`auto` by default, `ask`, `draft`)
+  replaces `hold_for_owner`, which is ignored: to keep the pause, choose it again in Settings. Paused research can be
+  handed to the firm with *Let the firm decide* or `aladeen resolve --auto`.
+- **Fewer dead ends in the data.** Server errors are retried, and when Screener is unreachable the firm uses its own
+  archived copy of the statements (at most 100 days old) and says so.
+- **Faster.** Data sources and filings are fetched in parallel, each filing is parsed once and kept,
+  the bull and bear openings are written while the valuation runs, the filings digest is not re-read for a revision,
+  and the debate ruling and risk review are not repeated when the valuation did not change. The bear's opening no
+  longer sees the bull's; it answers it in the rebuttal.
 - **A conflict is asked once.** A conflict that repeats an earlier ruling in new words (at the follow-up, at
   the council, or in the company's next research) is settled by that ruling. Duplicates in one pause are merged.
   Rulings carry over to the same company's research for `carry_rulings_days` (default 90), including rulings

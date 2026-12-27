@@ -29,6 +29,7 @@ Precedence: defaults in `aladeen/config.py` < environment variables (and `.env`)
 | `research_brief` | The firm's deep-dive brief (editable in Settings; max 8,000 characters; empty = standard process only) |
 | `council_followup` | on — when the council finds the research incomplete, gaps go back to the desks and the decision is re-signed |
 | `council_recheck` | on — after a follow-up that changed memos, the council reviews the report once more |
+| `conflict_policy` | `auto` — the firm settles conflicting evidence from the best source, else prudently, and discloses it. `ask` pauses for your ruling; `draft` publishes without a rating. Replaces `hold_for_owner`, which is ignored |
 | `block_incomplete_reports` | on — a report the council still finds incomplete is published as a DRAFT and the call is not logged |
 | `reality_check_revision` | on — see `reality_check_threshold` |
 | `cio_valuation_challenge` | on — the CIO may dispute one valuation input; the analyst re-runs the valuation and the CIO signs again (the rating still follows the bands) |
