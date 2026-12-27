@@ -112,10 +112,14 @@ Before finalising, assess whether complete and accurate research has been done. 
     # After the independent council, send its gaps back to the desks once and re-sign the decision.
     "council_followup": True,
     "council_recheck": True,  # after a follow-up that changed memos, the council reviews once more
-    "block_incomplete_reports": True,  # still incomplete after that: publish as a draft, do not log the call
-    # A decision-changing conflict pauses the research until the owner rules on it (dashboard or `aladeen resolve`).
-    # Off: the desk work is published as a draft at once and the call is not logged.
-    "hold_for_owner": True,
+    # Still incomplete after that. Off: the call is rated, filed and published with the open gaps stated on it.
+    # On: it is published as a draft without a rating and not filed.
+    "block_incomplete_reports": False,
+    # What to do with a conflict that could change the decision:
+    #   auto   the evidence desk settles it from the best source it can reach, else on prudence, and discloses it
+    #   ask    the research pauses until the owner rules on it (dashboard or `aladeen resolve`)
+    #   draft  the desk work is published as a draft at once and the call is not logged
+    "conflict_policy": "auto",
     # Rulings on a company are reused by its next research for this many days (0: every research asks afresh).
     "carry_rulings_days": 90,
     "reality_check_revision": True,  # a target far from price and consensus goes back to the analyst once
@@ -136,7 +140,7 @@ EDITABLE = [
     "blume_adjust_beta", "roll_forward_target", "reality_check_threshold", "tax_rate",
     "terminal_growth_cap", "dcf_weight", "scenario_probabilities", "scenario_multiple_factors",
     "margin_of_safety", "rating_bands", "firm_name", "analyst_name", "port", "open_browser",
-    "research_brief", "council_followup", "council_recheck", "block_incomplete_reports", "hold_for_owner",
+    "research_brief", "council_followup", "council_recheck", "block_incomplete_reports", "conflict_policy",
     "carry_rulings_days",
     "reality_check_revision",
     "cio_valuation_challenge", "call_id_floor", "filings_chars_per_document", "max_presentations",
@@ -235,6 +239,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("Terminal growth cap must be below the cost of equity")
     if cfg["document_mode"] not in ("focused", "full"):
         raise ValueError("Document mode must be 'focused' or 'full'")
+    if cfg["conflict_policy"] not in ("auto", "ask", "draft"):
+        raise ValueError("Conflict policy must be 'auto', 'ask' or 'draft'")
     for key in ("llm_provider", "deep_provider", "quick_provider"):
         if cfg.get(key) and cfg[key] not in PROVIDER_IDS:
             raise ValueError(f"Unknown AI provider {cfg[key]!r}; choose from {', '.join(PROVIDER_IDS)}")

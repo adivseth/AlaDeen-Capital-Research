@@ -205,12 +205,14 @@ def create_app(home_dir: str | None = None) -> FastAPI:
 
     @app.post("/api/runs/{run_id}/resolve")
     def resolve(run_id: str, payload: dict = Body(...)):
-        """The owner rules on the conflicts that paused a research; the research then continues."""
+        """The owner rules on the conflicts that paused a research, or leaves them to the firm (``auto``); the research
+        then continues."""
         rulings = payload.get("rulings") or {}
         if not isinstance(rulings, dict) or not all(isinstance(v, dict) for v in rulings.values()):
             raise HTTPException(400, "rulings must map each question id to {ruling, value}")
         try:
-            return {"id": mgr.resolve(run_id, rulings, publish_draft=bool(payload.get("publish_draft")))}
+            return {"id": mgr.resolve(run_id, rulings, publish_draft=bool(payload.get("publish_draft")),
+                                      auto=bool(payload.get("auto")))}
         except KeyError as e:
             raise HTTPException(404, "Research not found") from e
         except ValueError as e:

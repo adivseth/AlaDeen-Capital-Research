@@ -23,6 +23,7 @@ from aladeen.firm.schemas import (
     DebateVerdict,
     DeskReviewSet,
     ESGPillar,
+    EvidencePositions,
     FinalCall,
     ResearchMandate,
     RiskItem,
@@ -252,6 +253,12 @@ def demo_responder(name: str, schema, system: str, user: str):
                               recommendation="Run a real ticker with an API key.", verdict="WAIT",
                               one_thing_first="Add an API key in Settings and research a real company.",
                               gaps_in_report=["All data is synthetic."], report_complete=False)
+    if schema is EvidencePositions:
+        n = len(re.findall(r"^## Conflict \d+", user, re.M))
+        return EvidencePositions(positions=[
+            {"index": i, "basis": "prudent_assumption", "would_settle_it": "The audited annual report.",
+             "position": "No document in the demo settles this. The firm works from the less favourable reading."}
+            for i in range(n)])
     if schema is ConflictMatches:  # the demo treats every conflict as new
         return ConflictMatches()
     raise ValueError(f"No demo response for {name} / {schema}")

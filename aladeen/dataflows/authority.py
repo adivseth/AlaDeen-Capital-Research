@@ -200,22 +200,27 @@ def owner_key(record) -> str:
 
 
 def apply_owner_facts(records, owner_facts):
-    """The firm owner settles a fact the filings could not: the unresolved record takes the owner's figure and
-    keeps the vendor readings and evidence beside it, so the report shows both the conflict and the ruling."""
+    """The firm owner (or, ``by: firm``, the evidence desk) settles a fact the filed rows could not: the unresolved
+    record takes that figure and keeps the vendor readings and evidence beside it, so the report shows both the
+    conflict and how it was settled."""
     for record in records:
         ruling = owner_facts.get(owner_key(record)) if owner_facts else None
         if record["status"] == "unresolved" and ruling and ruling.get("value") is not None:
-            record.update(value=float(ruling["value"]), status="owner", owner_note=ruling.get("note") or "")
+            record.update(value=float(ruling["value"]), status=ruling.get("by") or "owner",
+                          owner_note=ruling.get("note") or "")
     return records
 
 
 def summary(record):
     source = record["evidence"]
+    if record["status"] == "firm":
+        return (f"{record['period']} {record['scope']} {record['metric']}: {record['value']:.12g} {record['unit']} "
+                f"(the firm's working figure: {record.get('owner_note') or 'no note'})")
     if record["status"] == "owner":
-        return (f"{record['period']} {record['scope']} {record['metric']}: {record['value']:g} {record['unit']} "
+        return (f"{record['period']} {record['scope']} {record['metric']}: {record['value']:.12g} {record['unit']} "
                 f"(set by the firm owner: {record.get('owner_note') or 'no note'})")
     detail = (
-        f"{record['value']:g} {record['unit']} ({source[0]['url']}, PDF p.{source[0]['page']})"
+        f"{record['value']:.12g} {record['unit']} ({source[0]['url']}, PDF p.{source[0]['page']})"
         if record["status"] == "verified"
         else "unresolved; a scope-matched filed figure is required"
     )

@@ -147,7 +147,8 @@ def _summary(rec: dict, url: str | None) -> None:
         where = f"Rule on them in the dashboard ({url}) or here: " if url else "Rule on them here: "
         console.print(Panel(f"[bold]{rec.get('headline') or 'Paused for your ruling'}[/]\n\nThe firm will not value "
                             "the company or sign a call on conflicting evidence.\n"
-                            f"{where}[bold]aladeen resolve {rec['id']}[/]",
+                            f"{where}[bold]aladeen resolve {rec['id']}[/]\n"
+                            f"Or let the firm settle them: [bold]aladeen resolve {rec['id']} --auto[/]",
                             title="Research paused", border_style="#b7791f"))
         return
     if rec.get("status") != "done":
@@ -308,7 +309,7 @@ def _ask_rulings(hold: dict) -> tuple[dict, bool]:
         for t in q.get("also") or []:
             console.print(f"   [dim]Also raised as: {t}[/]")
         if q["kind"] == "data":
-            feeds = ", ".join(f"{k} {v:g}" for k, v in (q.get("feeds") or {}).items())
+            feeds = ", ".join(f"{k} {v:.12g}" for k, v in (q.get("feeds") or {}).items())
             console.print(f"   Vendor readings ({q['unit']}): {feeds or 'none'}")
             for e in q.get("evidence") or []:
                 console.print(f"   Filed: {e.get('title')} p.{e.get('page')}: {e.get('line')}")
@@ -347,6 +348,8 @@ def resolve(
     port: int | None = typer.Option(None, help="Dashboard port (default from Settings, 8765)"),
     browser: bool | None = typer.Option(None, "--browser/--no-browser", help="Open the dashboard in a browser"),
     headless: bool = typer.Option(False, "--headless", help="No dashboard: run in this terminal only"),
+    auto: bool = typer.Option(False, "--auto", help="Ask me nothing: the firm settles every open conflict from the "
+                                                    "best evidence it can reach, else on prudence"),
 ):
     """Rule on the conflicts that paused a research, then let the firm carry on from where it stopped."""
     console.print(Panel(BANNER, border_style="#6366f1"))
@@ -360,9 +363,9 @@ def resolve(
         if not rec or rec["status"] != "awaiting":
             console.print("[red]This research is not waiting for your ruling.[/]")
             raise typer.Exit(2)
-        rulings, draft = _ask_rulings(open_questions(rec["out_dir"]))
+        rulings, draft = ({}, False) if auto else _ask_rulings(open_questions(rec["out_dir"]))
         try:
-            mgr.resolve(run_id, rulings, publish_draft=draft)
+            mgr.resolve(run_id, rulings, publish_draft=draft, auto=auto)
         except (KeyError, ValueError) as e:
             console.print(f"[red]{e}[/]")
             raise typer.Exit(2) from e
@@ -378,9 +381,9 @@ def resolve(
     if rec.get("status") != "awaiting":
         console.print("[red]This research is not waiting for your ruling.[/]")
         raise typer.Exit(2)
-    rulings, draft = _ask_rulings(rec["hold"])
-    r = http.post(f"{_base(port)}/api/runs/{run_id}/resolve", json={"rulings": rulings, "publish_draft": draft},
-                  timeout=30)
+    rulings, draft = ({}, False) if auto else _ask_rulings(rec["hold"])
+    r = http.post(f"{_base(port)}/api/runs/{run_id}/resolve",
+                  json={"rulings": rulings, "publish_draft": draft, "auto": auto}, timeout=30)
     if not r.ok:
         console.print(f"[red]{r.json().get('detail', r.text)}[/]")
         raise typer.Exit(2)

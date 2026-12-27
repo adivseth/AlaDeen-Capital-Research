@@ -8,6 +8,7 @@ figure in the final report traceable to a source.
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -112,8 +113,36 @@ def _records_to_df(rec: dict | None) -> pd.DataFrame:
     return pd.DataFrame(rec, index=idx)
 
 
+STATEMENTS_MAX_AGE_DAYS = 100  # about a quarter: older archived statements would miss a results season
+
+
+def _archived_statements(snapshots: Path | None, as_of: date) -> tuple[FactPack, str] | None:
+    """The firm's own latest archived copy with statements, for a day when Screener cannot be reached."""
+    for p in sorted(snapshots.glob("*.json"), reverse=True) if snapshots else []:
+        if not 0 <= (as_of - date.fromisoformat(p.name[:10])).days <= STATEMENTS_MAX_AGE_DAYS:
+            continue
+        try:
+            old = FactPack.load(p)
+        except (ValueError, TypeError, KeyError):
+            continue
+        # a snapshot taken during an outage holds an older copy: its age counts from the day Screener was last read
+        day = old.screener.get("archived_on") or p.name[:10]
+        if (old.screener.get("tables", {}).get("profit_loss", {}).get("rows")
+                and (as_of - date.fromisoformat(day)).days <= STATEMENTS_MAX_AGE_DAYS):
+            return old, day
+    return None
+
+
 def build_factpack(ticker: str, as_of: date, cfg: dict, *, http: Http | None = None,
                    progress=lambda msg: None) -> FactPack:
+    """Sources that do not depend on each other are fetched at the same time; results are read in a fixed order, so
+    the fact pack and its warnings are the same as if they had been fetched one by one."""
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return _build_factpack(ticker, as_of, cfg, http, progress, pool)
+
+
+def _build_factpack(ticker: str, as_of: date, cfg: dict, http: Http | None, progress,
+                    pool: ThreadPoolExecutor) -> FactPack:
     sym: Symbol = normalize(ticker)
     snapshots = Path(cfg["home_dir"]) / "snapshots" / sym.yahoo if cfg.get("home_dir") else None
     if as_of < date.today() and snapshots is not None:
@@ -135,6 +164,10 @@ def build_factpack(ticker: str, as_of: date, cfg: dict, *, http: Http | None = N
             "documents and peer data are as fetched today and may include later information."
         )
 
+    prices = pool.submit(yahoo.ohlcv, sym.yahoo, as_of, cfg["history_years"])
+    benchmark = pool.submit(yahoo.ohlcv, fp.benchmark, as_of, cfg["history_years"])
+    snapshot = pool.submit(yahoo.snapshot, sym.yahoo)
+
     # 1. Screener: statements, shareholding, peers, document links
     progress("Screener.in: financial statements, shareholding, documents")
     sc = ScreenerClient(http)
@@ -145,7 +178,15 @@ def build_factpack(ticker: str, as_of: date, cfg: dict, *, http: Http | None = N
             fp.warn("Screener shows standalone figures (no consolidated statements available).")
     except DataUnavailable as e:
         fp.warn(f"Screener unavailable: {e}")
-    if fp.screener.get("warehouse_id"):
+        archived = _archived_statements(snapshots, as_of)
+        if archived:
+            old, day = archived
+            fp.screener, fp.peers = {**old.screener, "archived_on": day}, old.peers
+            fp.sources.append({"name": f"Screener.in company page (archived copy of {day})",
+                               "url": fp.screener.get("url")})
+            fp.warn(f"Statements, shareholding and peers come from the firm's archived copy of {day}; anything "
+                    "published since is missing.")
+    if fp.screener.get("warehouse_id") and not fp.peers:
         try:
             fp.peers = sc.peers(fp.screener["warehouse_id"])
         except DataUnavailable as e:
@@ -154,7 +195,7 @@ def build_factpack(ticker: str, as_of: date, cfg: dict, *, http: Http | None = N
     # 2. Yahoo: prices (point-in-time) and snapshot
     progress("Yahoo Finance: 10-year prices and snapshot")
     try:
-        fp.prices = yahoo.ohlcv(sym.yahoo, as_of, cfg["history_years"])
+        fp.prices = prices.result()
         fp.sources.append({"name": f"Yahoo Finance daily prices ({sym.yahoo})",
                            "url": f"https://finance.yahoo.com/quote/{sym.yahoo}/history"})
     except DataUnavailable as e:
@@ -179,11 +220,11 @@ def build_factpack(ticker: str, as_of: date, cfg: dict, *, http: Http | None = N
             except DataUnavailable as e2:
                 fp.warn(f"Screener price history unavailable: {e2}")
     try:
-        fp.benchmark_prices = yahoo.ohlcv(fp.benchmark, as_of, cfg["history_years"])
+        fp.benchmark_prices = benchmark.result()
     except DataUnavailable as e:
         fp.warn(f"Benchmark {fp.benchmark} prices unavailable: {e}")
     try:
-        fp.yahoo = yahoo.snapshot(sym.yahoo)
+        fp.yahoo = snapshot.result()
     except Exception as e:  # noqa: BLE001 - yfinance can raise anything
         fp.warn(f"Yahoo snapshot unavailable: {e}")
 
@@ -202,14 +243,21 @@ def build_factpack(ticker: str, as_of: date, cfg: dict, *, http: Http | None = N
         "pros": sc_.get("pros", []),
         "cons": sc_.get("cons", []),
     }
+    # News, web research and filings need only the company's name and links, so they are fetched side by side.
+    news = pool.submit(news_mod.company_news, http, fp.company["name"], sym.base, as_of, cfg["news_lookback_days"])
+    web = pool.submit(backups.web_research, fp.company["name"], cfg)
+    filings = (pool.submit(docs_mod.collect, http, sc_["documents"], cfg["max_annual_reports"],
+                           cfg["max_concall_transcripts"], cfg["document_mode"], cfg["document_char_budget"],
+                           fallback=lambda url: backups.document_text(url, cfg),
+                           max_presentations=cfg.get("max_presentations", 2))
+               if cfg.get("fetch_documents", True) and sc_.get("documents") else None)
     fp.company["logo"] = logo_mod.logo_data_uri(http, sc_.get("logo_url")) or logo_mod.monogram_svg(
         fp.company["name"])
 
     # 4. News
     progress("News: Google News RSS")
     try:
-        fp.news = news_mod.company_news(http, fp.company["name"], sym.base, as_of,
-                                        cfg["news_lookback_days"])
+        fp.news = news.result()
         fp.sources.append({"name": "Google News RSS search", "url": "https://news.google.com"})
     except Exception as e:  # noqa: BLE001
         fp.warn(f"News feed unavailable: {e}")
@@ -217,20 +265,15 @@ def build_factpack(ticker: str, as_of: date, cfg: dict, *, http: Http | None = N
     # 4b. Web research (optional, needs an Exa key): analyst coverage, sector outlook, company history
     if backups.key(cfg, "exa"):
         progress("Web research (Exa): analyst coverage, sector outlook, company history")
-        fp.web = backups.web_research(fp.company["name"], cfg)
+        fp.web = web.result()
         fp.sources += [{"name": f"{w['title']} ({w['date'] or 'undated'})", "url": w["url"]} for w in fp.web]
         if not fp.web:
             fp.warn("Web research returned nothing; analyst coverage and sector outlook rely on other material.")
 
     # 5. Annual reports and concall transcripts
-    if cfg.get("fetch_documents", True) and sc_.get("documents"):
+    if filings:
         progress("Filings: annual reports and concall transcripts")
-        docs = docs_mod.collect(http, sc_["documents"], cfg["max_annual_reports"],
-                                cfg["max_concall_transcripts"], cfg["document_mode"],
-                                cfg["document_char_budget"],
-                                fallback=lambda url: backups.document_text(url, cfg),
-                                max_presentations=cfg.get("max_presentations", 2))
-        for d in docs:
+        for d in filings.result():
             rec = d.as_dict()
             rec["filed_on"] = next((a.get("date") for a in sc_["documents"].get("announcements", [])
                                          if a.get("url") == d.url and a.get("date")), None)

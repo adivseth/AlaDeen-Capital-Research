@@ -6,7 +6,8 @@
     → Compliance audits the memos; CIO reviews and sends weak memos back for revision
     → Valuation Analyst sets assumptions; the engine values the company; a target far from both the
       price and the consensus goes back to the analyst once (reality check)
-    → Bull and Bear Advocates open on the business (valuation hidden), then rebut with it; CIO rules
+      (meanwhile the Bull and Bear Advocates write their openings on the business, valuation hidden)
+    → Bull and Bear rebut each other with the valuation in hand; CIO rules
     → Chief Risk Officer stress-tests the view
     → CIO signs the decision, or challenges the valuation once and signs again
     → Compliance audits every number and enforces the rating bands
@@ -15,9 +16,14 @@
     → Publishing Editor typesets and files the report
 
 A decision-changing conflict (a vendor figure the filings cannot settle, or contradictory claims the CIO or the
-council flags) holds the research for the firm owner instead of carrying it forward. The open questions are saved to
-``owner_questions.json``; the owner's rulings go to ``owner_rulings.json`` and the research resumes from its journal:
-finished work is reused, the rulings are applied, and every later agent reads them as settled facts.
+council flags) never reaches the valuation unsettled. What happens to it is the setting ``conflict_policy``:
+
+- ``auto`` (default): the evidence desk (``firm/evidence.py``) settles it from the best source it can reach, else on
+  prudence. The positions are saved to ``auto_positions.json``, given to every later agent and published in the report.
+- ``ask``: the research holds for the firm owner. The open questions are saved to ``owner_questions.json``; the owner's
+  rulings go to ``owner_rulings.json`` and the research resumes from its journal: finished work is reused, the rulings
+  are applied, and every later agent reads them as settled facts.
+- ``draft``: the desk work is published as a draft without a call.
 
 Every step is announced on an EventLog so the dashboard can show the office at work.
 """
@@ -30,7 +36,7 @@ import json
 import time
 import traceback
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -40,7 +46,7 @@ from aladeen.dataflows.authority import owner_key
 from aladeen.dataflows.factpack import FactPack, build_factpack
 from aladeen.dataflows.symbols import normalize, safe_component
 from aladeen.firm import context as cx
-from aladeen.firm import staff
+from aladeen.firm import evidence, staff
 from aladeen.firm.events import EventLog
 from aladeen.firm.journal import JOURNAL_FILE, JournalRunner
 from aladeen.firm.schemas import ValuationAssumptions
@@ -51,6 +57,8 @@ from aladeen.quant.engine import compute_quant, value_company
 
 QUESTIONS_FILE = "owner_questions.json"
 RULINGS_FILE = "owner_rulings.json"
+POSITIONS_FILE = "auto_positions.json"
+STAGES = ("review", "followup", "council")  # where conflicts are settled, in order
 
 
 class OwnerHold(Exception):  # noqa: N818 - a pause, not a failure
@@ -85,12 +93,14 @@ def open_questions(out_dir: str | Path) -> dict | None:
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
 
-def record_rulings(out_dir: str | Path, answers: dict[str, dict], publish_draft: bool = False) -> dict:
+def record_rulings(out_dir: str | Path, answers: dict[str, dict], publish_draft: bool = False,
+                   auto: bool = False) -> dict:
     """Check the owner's answers against the open questions and add them to the research's rulings.
 
     ``answers`` maps a question id to ``{"ruling": text, "value": number}``. A conflict needs a ruling in words; a
     data question needs the figure to use (the ruling is the note on where it comes from). With ``publish_draft``
-    the owner declines to rule: the research publishes the desk work as a draft, as before, and logs no call."""
+    the owner declines to rule: the research publishes the desk work as a draft, as before, and logs no call. With
+    ``auto`` the owner leaves the unanswered questions, and any later ones, to the evidence desk."""
     held = open_questions(out_dir)
     if not held:
         raise ValueError("This research is not waiting for a ruling")
@@ -120,9 +130,10 @@ def record_rulings(out_dir: str | Path, answers: dict[str, dict], publish_draft:
             continue
         rulings[qid] = {"kind": q["kind"], "question": q["text"], "ruling": text, "value": value,
                         "unit": q.get("unit"), "at": time.time()}
-    if missing and not publish_draft:
+    if missing and not (publish_draft or auto):
         raise ValueError("Rule on every open question first: " + "; ".join(_short(m, 120) for m in missing))
     saved["publish_draft"] = bool(publish_draft)
+    saved["auto"] = bool(auto)
     p.write_text(json.dumps(saved, indent=2), encoding="utf-8")
     return saved
 
@@ -208,14 +219,17 @@ class ResearchRun:
         self.resume = resume
         self.out_dir = out_dir
         if out_dir and not resume:
-            for name in (JOURNAL_FILE, "prior_calls.json", QUESTIONS_FILE, RULINGS_FILE):
+            for name in (JOURNAL_FILE, "prior_calls.json", QUESTIONS_FILE, RULINGS_FILE, POSITIONS_FILE):
                 (Path(out_dir) / name).unlink(missing_ok=True)
         self._inner = runner or LangChainRunner(cfg)
         self.runner = JournalRunner(self._inner, Path(out_dir) / JOURNAL_FILE) if out_dir else self._inner
         self.ev = events or EventLog()
         self.factpack_loader = factpack_loader
         self.state: dict[str, Any] = {"ticker": ticker, "as_of": self.as_of.isoformat(), "errors": [],
-                                      "audit": {}, "revisions": [], "owner_rulings": [], "rulings_md": ""}
+                                      "audit": {}, "revisions": [], "owner_rulings": [], "firm_positions": [],
+                                      "rulings_md": ""}
+        self._desk_cache: dict = {}  # the filings digest, read once per research
+        self._openings: dict[str, Future] = {}
 
     # ------------------------------------------------------------------ helpers
     def _work(self, agent: str, task: str) -> None:
@@ -227,7 +241,11 @@ class ResearchRun:
     def _known(self) -> list[float]:
         s = self.state
         fp, q = s["fp"], s["quant"]
-        texts = [cx.full_fact_sheet(fp, q), s.get("debate_material", ""), s.get("rulings_md", ""),
+        # The evidence desk's own wording is audited like any agent's: only its figures and excerpts count as known.
+        texts = [cx.full_fact_sheet(fp, q), staff.rulings_md(s["owner_rulings"]),
+                 staff.memos_md(s.get("memos", {})) if s.get("debate_material") else "",
+                 *(x["text"] for p in s["firm_positions"] for x in p.get("excerpts", [])),
+                 *(f"{p['question']} {p['value'] or ''}" for p in s["firm_positions"]),
                  *s.get("materials", {}).values(),
                  *(d.get("text", "") for d in fp.documents)]
         extra: list[float] = []
@@ -351,7 +369,8 @@ class ResearchRun:
         def work(desk):
             brief = next(b.focus for b in s["mandate"].briefs if b.desk == desk)
             self._work(desk, _short(brief, 140))
-            text, material = staff.write_memo(desk, self.runner, self.cfg, s["fp"], s["quant"], s["mandate"])
+            text, material = staff.write_memo(desk, self.runner, self.cfg, s["fp"], s["quant"], s["mandate"],
+                                              cache=self._desk_cache)
             self.ev.log(desk, f"Memo submitted to the CIO ({len(text.split())} words)", _short(text, 900))
             self.ev.agent(desk, "waiting", "Memo with the CIO")
             return desk, text, material
@@ -403,7 +422,7 @@ class ResearchRun:
             self._work(r.desk, "Revising memo: " + _short(r.notes, 120))
             text, material = staff.write_memo(r.desk, self.runner, self.cfg, s["fp"], s["quant"],
                                               s["mandate"], revision_notes=r.notes, previous=s["memos"][r.desk],
-                                              peer_memos=peers)
+                                              peer_memos=peers, cache=self._desk_cache)
             self.ev.log(r.desk, "Revised memo submitted", _short(text, 900))
             self.ev.agent(r.desk, "waiting", "Revised memo with the CIO")
             return r, text, material
@@ -450,6 +469,7 @@ class ResearchRun:
         self.ev.phase("valuation")
         s = self.state
         s["valuation_revisions"] = []
+        self._open_debate()
         self.ev.message("cio", "valuation", "Value the company. Answer the key questions in your assumptions.")
         self._work("valuation", "Setting growth, margin, reinvestment and scenario assumptions")
         reason = self.cfg.get("review_reason")
@@ -473,26 +493,40 @@ class ResearchRun:
     def _set_debate_material(self) -> None:
         s = self.state
         prior = calllog.prior_calls_md(s["prior_calls"])
-        rulings = s.get("rulings_md", "")
-        s["debate_material_open"] = staff.debate_material(s["fp"], s["quant"], None, s["memos"],
-                                                          s["desk_review"].synthesis, prior, rulings)
         s["debate_material"] = staff.debate_material(s["fp"], s["quant"], s["valuation"], s["memos"],
-                                                     s["desk_review"].synthesis, prior, rulings)
+                                                     s["desk_review"].synthesis, prior, s["rulings_md"])
+
+    def _debate_turn(self, side: str, material: str, history: list[dict], r: int) -> dict:
+        self._work(side, "Opening case" if r == 0 else "Rebuttal")
+        text = staff.debate_turn(side, self.runner, self.cfg, material, history, r)
+        self.ev.log(side, ("Opening case" if r == 0 else "Rebuttal") + " delivered", _short(text, 900))
+        self.ev.agent(side, "waiting", "Listening to the other side")
+        return {"side": side, "round": r, "text": text}
+
+    def _open_debate(self) -> None:
+        """The openings argue the business before the valuation exists, so they are written while the Valuation Analyst
+        works. Each side answers the other in the rebuttal. When there is no rebuttal round, the bear waits for the
+        bull's opening and answers it there."""
+        s = self.state
+        material = staff.debate_material(s["fp"], s["quant"], None, s["memos"], s["desk_review"].synthesis,
+                                         calllog.prior_calls_md(s["prior_calls"]), s["rulings_md"])
+        s["debate_material_open"] = material
+        self.ev.message("cio", "bull", "Make the case for owning it.")
+        self.ev.message("cio", "bear", "Make the case against it. Lead with what most threatens value here.")
+        pool = ThreadPoolExecutor(max_workers=2)
+        bull = pool.submit(self._debate_turn, "bull", material, [], 0)
+        answers = self.cfg["max_debate_rounds"] < 1
+        bear = pool.submit(lambda: self._debate_turn("bear", material, [bull.result()] if answers else [], 0))
+        self._openings = {"bull": bull, "bear": bear}
+        pool.shutdown(wait=False)
 
     def _debate(self) -> None:
         self.ev.phase("debate")
         s = self.state
-        s["debate"] = []
-        self.ev.message("cio", "bull", "Make the case for owning it.")
-        self.ev.message("cio", "bear", "Make the case against it. Lead with what most threatens value here.")
-        for r in range(self.cfg["max_debate_rounds"] + 1):
-            material = s["debate_material_open"] if r == 0 else s["debate_material"]
+        s["debate"] = [self._openings[side].result() for side in ("bull", "bear")]
+        for r in range(1, self.cfg["max_debate_rounds"] + 1):
             for side in ("bull", "bear"):
-                self._work(side, "Opening case" if r == 0 else "Rebuttal")
-                text = staff.debate_turn(side, self.runner, self.cfg, material, s["debate"], r)
-                s["debate"].append({"side": side, "round": r, "text": text})
-                self.ev.log(side, ("Opening case" if r == 0 else "Rebuttal") + " delivered", _short(text, 900))
-                self.ev.agent(side, "waiting", "Listening to the other side")
+                s["debate"].append(self._debate_turn(side, s["debate_material"], s["debate"], r))
         for side in ("bull", "bear"):
             self._done(side, "Debate closed")
         self._work("compliance", "Auditing numbers used in the debate")
@@ -534,7 +568,7 @@ class ResearchRun:
                                  self.audit_md(s["audit"]))
         if final.valuation_challenge and self.cfg.get("cio_valuation_challenge", True):
             # The CIO disputes the valuation: the analyst re-runs it once, then the CIO signs again.
-            before = s["valuation"]["target_price"]
+            before, shown = s["valuation"]["target_price"], s["debate_material"]
             self.ev.message("cio", "valuation", "I dispute the valuation: " + _short(final.valuation_challenge, 220))
             self._work("valuation", "Re-running the valuation on the CIO's challenge")
             s.setdefault("valuation_revisions", []).append({"by": "cio", "note": final.valuation_challenge,
@@ -543,7 +577,8 @@ class ResearchRun:
             s["valuation_revisions"][-1]["after"] = v["target_price"]
             self._done("valuation", "Revised valuation delivered to the CIO")
             self._set_debate_material()
-            self._refresh_risk_after_revision()
+            if s["debate_material"] != shown:  # the analyst held firm: the debate and risk rulings already stand on it
+                self._refresh_risk_after_revision()
             self._work("cio", "Re-signing the decision on the revised valuation")
             final = staff.cio_decide(self.runner, self.cfg, s["debate_material"], s["debate_verdict"],
                                      s["risk_review"], self.audit_md(s["audit"]))
@@ -614,37 +649,31 @@ class ResearchRun:
         if s.get("rulings_md"):
             notes += "\n\n" + s["rulings_md"]
         review = staff.cio_review(self.runner, self.cfg, s["mandate"], s["memos"], notes)
+        positions = []
         if review.unresolved_material_conflicts:
-            self._settle("followup", review.unresolved_material_conflicts, "cio")  # holds for the owner
+            positions = self._settle("followup", review.unresolved_material_conflicts, "cio")  # may hold for the owner
             if s["evidence_gaps"]:
                 self.ev.log("cio", "Decision held for primary evidence: " + "; ".join(s["evidence_gaps"]))
                 self.ev.phase("followup", "done")
                 return
         to_revise = [r for r in review.reviews if r.verdict == "revise" and r.desk in s["memos"]]
-        if not to_revise:
+        if not to_revise and not positions:
             self.ev.log("cio", "No desk memo needs to change for the council's gaps; they are disclosed in the report.")
         else:
-            self._revise(to_revise, "council")
-            for r in to_revise:
-                self._done(r.desk, "Council gap closed")
-            s["desk_review"] = review
-            for r in to_revise:
-                s["audit"][f"memo:{r.desk}"] = audit_mod.audit_text(s["memos"][r.desk], self._known())
+            if to_revise:
+                self._revise(to_revise, "council")
+                for r in to_revise:
+                    self._done(r.desk, "Council gap closed")
+                s["desk_review"] = review
+                known = self._known()
+                for r in to_revise:
+                    s["audit"][f"memo:{r.desk}"] = audit_mod.audit_text(s["memos"][r.desk], known)
+            challenge = []
             if any(r.revisit_value for r in to_revise):
-                before = s["valuation"]
-                v = self._run_valuation(challenge="Reassess affected inputs using these corrected memos: "
-                                        + staff.memos_md(s["memos"], tuple(r.desk for r in to_revise)))
-                s.setdefault("valuation_revisions", []).append(
-                    evidence_revision(before, v, "; ".join(r.notes for r in to_revise)))
-            self._set_debate_material()
-            if any(r.revisit_value or r.revisit_risk for r in to_revise):
-                self._refresh_risk_after_revision()
-            self._work("cio", "Re-signing the decision with the revised memos")
-            final = staff.cio_decide(self.runner, self.cfg, s["debate_material"], s["debate_verdict"], s["risk_review"],
-                                     self.audit_md(s["audit"]))
-            s["final"] = final.model_dump()
-            self.ev.log("cio", f"Decision re-signed after the council follow-up: {final.rating}. {final.headline}")
-            self._compliance()  # bands and number audit again on the new decision
+                challenge.append("Reassess affected inputs using these corrected memos: "
+                                 + staff.memos_md(s["memos"], tuple(r.desk for r in to_revise)))
+            self._resign("the council follow-up", positions, challenge=challenge, notes=[r.notes for r in to_revise],
+                         refresh=any(r.revisit_value or r.revisit_risk for r in to_revise))
             if self.cfg.get("council_recheck", True):
                 first = cv
                 self._council()
@@ -652,31 +681,85 @@ class ResearchRun:
         self._done("cio", "Decision signed")
         self.ev.phase("followup", "done")
 
+    def _resign(self, after: str, positions: list[dict], challenge: list[str] | None = None,
+                notes: list[str] | None = None, refresh: bool = False) -> None:
+        """Take new evidence through the valuation, the debate ruling, the risk office and the CIO's signature."""
+        s = self.state
+        challenge = list(challenge or [])
+        if positions:
+            challenge.append("Reassess the inputs affected by these working positions, taken after your valuation:\n"
+                             + staff.positions_md(positions))
+        if challenge:
+            before = s["valuation"]
+            self._work("valuation", "Re-running the valuation on the new evidence")
+            v = self._run_valuation(challenge="\n\n".join(challenge))
+            s.setdefault("valuation_revisions", []).append(evidence_revision(
+                before, v, "; ".join([*(notes or []), *(p["question"] for p in positions)])))
+            self._done("valuation", "Revised valuation delivered to the CIO")
+        self._set_debate_material()
+        if refresh or challenge:
+            self._refresh_risk_after_revision()
+        self._work("cio", "Re-signing the decision on the new evidence")
+        final = staff.cio_decide(self.runner, self.cfg, s["debate_material"], s["debate_verdict"], s["risk_review"],
+                                 self.audit_md(s["audit"]))
+        s["final"] = final.model_dump()
+        self.ev.log("cio", f"Decision re-signed after {after}: {final.rating}. {final.headline}")
+        self._compliance()  # bands and number audit again on the new decision
+
+    def _council_closing(self) -> dict:
+        """The chair's second look, when the council called the report incomplete and its conflicts are now settled."""
+        s = self.state
+        first = s["council"]["verdict"]
+        self._work("council", "The chair is checking the revised report")
+        try:
+            cv = staff.council_closing(self.runner, self.cfg, s["council"], report_summary_md(s)).model_dump()
+        except Exception as e:  # noqa: BLE001 - the first verdict stands
+            s["errors"].append(f"Council's second look failed: {e}")
+            return first
+        s["council"].update(verdict=cv, first_verdict=s["council"].get("first_verdict") or first)
+        self.ev.log("council", f"Council verdict on the revised report: {cv['verdict']}. {cv['recommendation']}",
+                    "\n".join(cv.get("gaps_in_report", [])))
+        self._done("council", f"Verdict: {cv['verdict']}")
+        return cv
+
     def _status(self) -> None:
-        """A report the council still finds incomplete is published as a draft and not logged as a call."""
+        """Every research ends with a rating. What the council still finds missing is stated on the report and beside
+        the call (``open_gaps``), unless ``block_incomplete_reports`` asks for an unrated draft instead."""
         s = self.state
         cv = (s.get("council") or {}).get("verdict") or {}
         incomplete = bool(cv) and not cv.get("report_complete", True)
         council_conflicts = cv.get("unresolved_material_conflicts") or []
         if council_conflicts and not s["evidence_gaps"]:
-            self._settle("council", council_conflicts, "council")  # holds for the owner; else what is left
+            positions = self._settle("council", council_conflicts, "council")  # may hold for the owner
             council_conflicts = []
+            if positions and not s["evidence_gaps"]:
+                self._resign("the council's conflicts were settled", positions)
+                if incomplete:
+                    cv = self._council_closing()
+                    incomplete = not cv.get("report_complete", True)
         gaps = s["evidence_gaps"] + council_conflicts
         s["report_status"] = "final"
         if gaps:
             s.update(report_status="draft", draft_reason="Verify against the primary documentation: " + "; ".join(gaps))
-        elif incomplete and self.cfg.get("block_incomplete_reports", True):
-            s.update(report_status="draft", draft_reason="The independent council found gaps that could change the call: "
-                     + "; ".join(cv.get("gaps_in_report") or ["see the council section"]))
+        elif incomplete:
+            missing = [*(cv.get("gaps_in_report") or []), *(cv.get("unresolved_material_conflicts") or [])]
+            missing = list(dict.fromkeys(missing)) or ["see the council section"]
+            if self.cfg.get("block_incomplete_reports", False):
+                s.update(report_status="draft", draft_reason="The independent council found gaps that could change the "
+                         "call: " + "; ".join(missing))
+            else:
+                s["open_gaps"] = missing
+                self.ev.log("cio", f"Rating published with {len(missing)} gap(s) the council still sees; they are stated "
+                                   "on the report.", "\n".join(missing))
         if s["report_status"] == "draft":
             if gaps or not s["fp"].synthetic:
                 s.update(decision_pending=True, final={"rating": None, "headline": "Awaiting evidence review"},
                          valuation={"target_price": None, "upside": None, "cmp": s["quant"]["market"]["cmp"]})
             self.ev.log("cio", "Report held as a DRAFT: " + _short(s["draft_reason"], 300))
 
-    # ------------------------------------------------------------------ the firm owner's rulings
-    def _load_rulings(self) -> dict:
-        p = self._saved_path(RULINGS_FILE)
+    # ------------------------------------------------------------------ settling conflicts
+    def _load_saved(self, name: str) -> dict:
+        p = self._saved_path(name)
         if not (p and p.exists()):
             return {}
         try:
@@ -684,38 +767,77 @@ class ResearchRun:
         except ValueError:
             return {}
 
-    def _settle(self, stage: str, conflicts: list[str], raised_by: str) -> None:
-        """Apply the owner's rulings, then hold the research if a decision-changing conflict is still open.
+    def _policy(self, saved: dict) -> str:
+        """The owner's choice for this research (made on a paused one) outranks the setting."""
+        if saved.get("publish_draft"):
+            return "draft"
+        return "auto" if saved.get("auto") else self.cfg.get("conflict_policy", "auto")
 
-        Data rulings put the owner's figure into the fact pack, so the engine can value the company. Every ruling,
-        from this hold or an earlier one, is given to the agents from the valuation onward as a settled fact. With
-        nothing ruled the agents' questions are unchanged, so a resumed research replays its saved answers."""
-        s, saved = self.state, self._load_rulings()
+    def _settle(self, stage: str, conflicts: list[str], raised_by: str) -> list[dict]:
+        """Apply the owner's rulings, then settle, hold or note every decision-changing conflict that is still open,
+        as ``conflict_policy`` says. Returns the evidence desk's positions taken at this stage.
+
+        A settled figure goes into the fact pack, so the engine can value the company. Every ruling and position is
+        given to the agents from the valuation onward. With nothing to settle the agents' questions are unchanged.
+        Positions are saved with the stage that took them and applied at that stage, so a resumed research asks the
+        same questions in the same order and replays its saved answers."""
+        s, saved = self.state, self._load_saved(RULINGS_FILE)
         rulings = {**carried_rulings(self.cfg, self.ticker, s["as_of"]), **(saved.get("rulings") or {})}
-        fp = s["fp"]
+        store = self._load_saved(POSITIONS_FILE)
+        taken = {k: p for k, p in store.items()
+                 if STAGES.index(p["stage"]) <= STAGES.index(stage) and k not in rulings}
+        taken.update({p["id"]: p for p in s["firm_positions"]})  # without an out_dir nothing is saved
+        self._apply(rulings, taken)
+        conflicts = list(dict.fromkeys(c.strip() for c in conflicts if c and c.strip()))
+        questions = [data_question(r) for r in s["quant"]["valuation_blockers"]]
+        questions += [conflict_question(c, raised_by) for c in conflicts]
+        known = {**taken, **rulings}
+        merged = {question_id("conflict", t) for p in taken.values() for t in p.get("also", [])}
+        open_ = self._drop_repeats([q for q in questions if q["id"] not in known and q["id"] not in merged], known)
+        settled = sum(q["id"] in rulings for q in questions)
+        if settled:
+            self.ev.log("cio", f"{settled} conflict(s) settled by the firm owner; the research continues on those rulings.")
+        policy = self._policy(saved)
+        if open_ and policy == "auto":
+            self._work("cio", f"Settling {len(open_)} conflict(s) from the best evidence available")
+            new = evidence.settle(open_, s["quant"]["valuation_blockers"], s["fp"], self.cfg, self.runner,
+                                  on_error=s["errors"].append)
+            for k, p in new.items():
+                p.update(id=k, stage=stage)
+                self.ev.log("cio", f"Conflict settled ({evidence.BASIS_LABELS[p['basis']]}): " + _short(p["question"], 240),
+                            p["ruling"])
+            taken.update(new)
+            self._save_json(POSITIONS_FILE, {**store, **new})
+            self._apply(rulings, taken)
+            known_numbers = self._known()
+            s["audit"]["evidence_desk"] = audit_mod.audit_text(
+                " ".join(p["ruling"] for p in taken.values() if p["kind"] == "conflict"), known_numbers)
+            open_ = [data_question(r) for r in s["quant"]["valuation_blockers"]]  # none, unless a figure was refused
+        s["evidence_gaps"] = [q["text"] for q in open_]
+        if open_ and policy == "ask" and self.out_dir:
+            raise OwnerHold(stage, open_)
+        return [p for p in taken.values() if p["stage"] == stage]
+
+    def _apply(self, rulings: dict, positions: dict) -> None:
+        """Put the settled figures into the fact pack and the settled points into the agents' material."""
+        s, fp = self.state, self.state["fp"]
+        settled = {**{k: {**p, "by": "firm"} for k, p in positions.items()}, **rulings}
         figures = {}
         for record in s["quant"]["valuation_blockers"]:
-            q, ruling = data_question(record), rulings.get(data_question(record)["id"])
+            q, ruling = data_question(record), settled.get(data_question(record)["id"])
             if ruling and ruling.get("value") is not None and q["key"] not in fp.owner_facts:
-                figures[q["key"]] = {"value": ruling["value"], "note": ruling.get("ruling") or ""}
+                figures[q["key"]] = {"value": ruling["value"], "note": ruling.get("ruling") or "",
+                                     "by": ruling.get("by") or "owner"}
         if figures:
             fp.owner_facts.update(figures)
             s["quant"] = compute_quant(fp, self.cfg)
             s["data_caveats"] = data_caveats(fp, s["quant"])
-            self.ev.log("data", "The firm owner's figures are in the fact pack: " + "; ".join(
-                f"{k.replace('|', ' ')} = {v['value']:g}" for k, v in figures.items()))
+            self.ev.log("data", "Settled figures are in the fact pack: " + "; ".join(
+                f"{k.replace('|', ' ')} = {v['value']:.12g}" for k, v in figures.items()))
         s["owner_rulings"] = [{"id": k, **r} for k, r in rulings.items()]
-        s["rulings_md"] = staff.rulings_md(s["owner_rulings"])
-        conflicts = list(dict.fromkeys(c.strip() for c in conflicts if c and c.strip()))
-        questions = [data_question(r) for r in s["quant"]["valuation_blockers"]]
-        questions += [conflict_question(c, raised_by) for c in conflicts]
-        open_ = self._drop_repeats([q for q in questions if q["id"] not in rulings], rulings)
-        settled = len(questions) - len(open_)
-        if settled:
-            self.ev.log("cio", f"{settled} conflict(s) settled by the firm owner; the research continues on those rulings.")
-        s["evidence_gaps"] = [q["text"] for q in open_]
-        if open_ and self.out_dir and self.cfg.get("hold_for_owner", True) and not saved.get("publish_draft"):
-            raise OwnerHold(stage, open_)
+        s["firm_positions"] = list(positions.values())
+        s["rulings_md"] = "\n\n".join(x for x in (staff.rulings_md(s["owner_rulings"]),
+                                                  staff.positions_md(s["firm_positions"])) if x)
 
     def _drop_repeats(self, open_: list[dict], rulings: dict) -> list[dict]:
         """Agents at different stages flag the same point in their own words. A conflict that repeats one the owner
@@ -727,14 +849,15 @@ class ResearchRun:
         ruled = [{"id": k, **r} for k, r in rulings.items()]
         try:
             matches = staff.match_conflicts(self.runner, self.cfg, [q["text"] for q in new], ruled)
-        except Exception as e:  # noqa: BLE001 - when the check fails, ask the owner rather than guess
+        except Exception as e:  # noqa: BLE001 - when the check fails, treat every conflict as new
             self.state["errors"].append(f"Repeat check on conflicts failed: {e}")
             return open_
         drop = set()
         for q, m in zip(new, matches, strict=True):
             if m["same_as"]:
                 drop.add(q["id"])
-                self.ev.log("cio", "Already ruled by the firm owner (same point, new wording): " + _short(q["text"], 200),
+                by = "settled by the evidence desk" if rulings[m["same_as"]].get("basis") else "ruled by the firm owner"
+                self.ev.log("cio", f"Already {by} (same point, new wording): " + _short(q["text"], 200),
                             "Ruling applied: " + (rulings[m["same_as"]].get("ruling") or rulings[m["same_as"]]["question"]))
             elif m["duplicate_of"] is not None:
                 drop.add(q["id"])
@@ -809,7 +932,7 @@ class ResearchRun:
                 if step == self._valuation:
                     self._settle("review", self.state["desk_review"].unresolved_material_conflicts, "cio")
                     if self.state["evidence_gaps"]:
-                        break  # holding is off: the desk work is published as a draft
+                        break  # the policy is "draft": the desk work is published without a call
                 step()
             if not self.state["evidence_gaps"]:
                 prior_band = (self.cfg.get("review_baseline") or {}).get("band_rating")
@@ -823,6 +946,7 @@ class ResearchRun:
             self._hold(h)
             return self.state
         except Exception as e:
+            wait(self._openings.values())  # an opening still being written is saved for the retry
             self.state["error"] = f"{type(e).__name__}: {e}"
             self.ev.emit("error", text=self.state["error"], detail=traceback.format_exc()[-2000:])
             raise

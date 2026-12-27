@@ -182,6 +182,23 @@ class CouncilVerdict(BaseModel):
     report_complete: bool
 
 
+# ------------------------------------------------------------------ the evidence desk
+class EvidencePosition(BaseModel):
+    index: int = Field(..., description="Number of the conflict")
+    basis: Literal["primary_filing", "reconciled", "prudent_assumption"]
+    position: str = Field(..., description="The position the firm works from, and why, in 1-3 sentences")
+    quote: str | None = Field(None, description="The deciding words, copied exactly from one excerpt")
+    quoted_value: float | None = Field(None, description="DATA only: the filed figure as printed, inside the quote")
+    quoted_unit: Literal["crore", "lakh", "million", "rupees", "%"] | None = None
+    would_settle_it: str = Field("", description="The document that would settle the point for good")
+
+
+class EvidencePositions(BaseModel):
+    """The evidence desk's working position on each conflict."""
+
+    positions: list[EvidencePosition] = Field(default_factory=list)
+
+
 # ------------------------------------------------------------------ the conflict register
 class ConflictMatch(BaseModel):
     index: int = Field(..., description="Index of the new conflict in the list")

@@ -76,7 +76,7 @@ def evidence(folder, request):
             continue
         data = json.loads(path.read_text(encoding="utf-8"))
         for key, value in data.items():
-            if key in ("report_status", "draft_reason", "decision_pending", "synthetic"):
+            if key in ("report_status", "draft_reason", "decision_pending", "synthetic", "open_gaps"):
                 context[key] = value
             if key == "fact_resolutions":
                 for record in value or []:

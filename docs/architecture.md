@@ -52,17 +52,38 @@ dashboard draws the office from them; finished runs replay from `events.json`.
    `journal.jsonl` (keyed by agent, tier, prompts, schema and nth occurrence, not by model). The fact pack and prior
    calls are frozen on the first attempt, so a retry builds identical prompts, replays finished answers and asks the
    AI only for what is missing. Failed calls are never stored.
-6. **Conflicts wait for the owner.** `ResearchRun._settle` runs before the valuation, after the council follow-up
-   and before publication. An open conflict (an unresolved annual fact or an `unresolved_material_conflicts` entry)
-   raises `OwnerHold`. The run writes `owner_questions.json` and stops with the status `awaiting`.
+6. **No conflict is carried forward unsettled.** `ResearchRun._settle` runs before the valuation, after the council
+   follow-up and before publication, on every unresolved annual fact and `unresolved_material_conflicts` entry.
+   `conflict_policy` decides what happens:
+   - `auto` (default): `firm/evidence.py` gathers ranked excerpts, one deep-tier judge proposes positions, and code
+     checks every quote and figure against the excerpts. What is left takes the prudent reading
+     (`prudent_figures` runs the engine on each vendor reading and keeps the lower value). Figures go into
+     `FactPack.owner_facts` with `by: firm` (status `firm` in `fact_resolutions`). Positions are saved with their stage
+     in `auto_positions.json`, so a resume applies them at the same point and replays the journal. `_resign` takes
+     positions made after the valuation back through valuation, risk office, signature and compliance.
+   - `draft`: the desk work is published without a call.
+   - `ask`: raises `OwnerHold`. The run writes `owner_questions.json` and stops with the status `awaiting`.
    `record_rulings` checks the owner's answers into `owner_rulings.json`. The resume replays the journal, puts
    owner figures into `FactPack.owner_facts` (status `owner` in `fact_resolutions`) and passes `staff.rulings_md`
-   to the valuation analyst, the debate material and the council summary. Without rulings those prompts are
+   to the valuation analyst, the debate material and the council summary. Without rulings or positions those prompts are
    unchanged, so earlier journals still replay.
-   Before holding, `_drop_repeats` asks a quick-tier clerk (`staff.match_conflicts`) whether each new conflict
+   Before settling, `_drop_repeats` asks a quick-tier clerk (`staff.match_conflicts`) whether each new conflict
    repeats a ruling or an earlier conflict in the list. Rulings come from this run, the company register
    (`<home>/rulings/<symbol>.json`, written by `RunManager.resolve`) and earlier run folders
    (`carried_rulings`).
+
+## Where the time goes
+
+Work that does not depend on other work runs side by side. One input changed for this: the bear's opening no longer
+sees the bull's.
+
+- Data: prices, snapshot, news, web research and filings are fetched concurrently and read in a fixed order. The page
+  text of each filing is cached (`documents.pdf_pages`), so a PDF is downloaded and parsed once.
+- Desks run in parallel. The filings digest is read once per research (`_desk_cache`), not again for a revision.
+- The bull and bear openings never see the valuation, so they are written while the Valuation Analyst works. Each side
+  answers the other in the rebuttal. With no rebuttal round the bear still waits for the bull and answers it.
+- After the CIO's valuation challenge, the debate ruling and risk review are repeated only if the valuation changed.
+- After a late conflict is settled, the council chair looks again; the five advisors are not asked twice.
 
 ## Extending
 
