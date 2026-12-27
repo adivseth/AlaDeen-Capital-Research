@@ -236,6 +236,7 @@ def build_context(state: dict, cfg: dict) -> dict[str, Any]:
         "warnings": list(dict.fromkeys(state.get("data_caveats", fp.warnings) + v.get("warnings", []))),
         "report_status": state.get("report_status", "final"),
         "draft_reason": state.get("draft_reason", ""),
+        "open_gaps": state.get("open_gaps", []),
         "owner_rulings": state.get("owner_rulings", []),
         "firm_positions": state.get("firm_positions", []),
         "basis_labels": BASIS_LABELS,
@@ -353,6 +354,8 @@ def transcript_md(state: dict) -> str:
                 "**Thesis pillars**", *_bullets(f.get("thesis_pillars")), "",
                 f"**Kill fact:** {f.get('kill_fact', '')}", "", f"**Rating rationale:** {f.get('rating_rationale', '')}",
                 ""]
+        if state.get("open_gaps"):
+            out += ["**Gaps the council still sees (they could change the call)**", *_bullets(state["open_gaps"]), ""]
     rc = state.get("rating_check") or {}
     if rc.get("note"):
         out += ["## Compliance", rc["note"], ""]
@@ -378,7 +381,7 @@ def _jsonable(state: dict) -> dict:
     keep = ["ticker", "as_of", "memos", "revisions", "assumptions", "debate", "final", "rating_check", "council",
             "audit", "errors", "prior_calls", "call_id", "valuation_revisions"]
     out = {k: state.get(k) for k in keep + ["report_status", "draft_reason", "decision_pending", "owner_rulings",
-                                          "firm_positions"]}
+                                          "firm_positions", "open_gaps"]}
     out["fact_resolutions"] = state["fp"].fact_resolutions
     for k in ("mandate", "desk_review", "debate_verdict", "risk_review"):
         out[k] = _plain(state.get(k))
@@ -411,6 +414,8 @@ def log_call(state: dict, cfg: dict, report_path: str | Path) -> dict | None:
         bench_close = float(fp.benchmark_prices["close"].iloc[-1])
     last_px_date = fp.prices.index[-1].date().isoformat()
     notes = [] if last_px_date == fp.as_of else [f"Closing price is from {last_px_date} (last trading day)."]
+    if state.get("open_gaps"):
+        notes.append("Rated with open gaps, per the council: " + "; ".join(state["open_gaps"]))
     row = {
         "call_date": fp.as_of, "company": fp.name, "ticker": fp.yahoo_symbol,
         "rating": f["rating"] + (f" ({f['qualifier']})" if f.get("qualifier") else ""),

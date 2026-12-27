@@ -211,7 +211,8 @@ def test_research_brief_reaches_cio_and_desks(cfg, tmp_path):
     assert {"cio_mandate", "fundamentals", "news"} <= seen
 
 
-def test_incomplete_report_is_a_draft_and_council_rechecks(cfg, tmp_path):
+@pytest.mark.parametrize("block", [False, True])
+def test_incomplete_report_is_rated_with_its_gaps_unless_blocked(cfg, tmp_path, block):
     from aladeen.firm.schemas import CouncilVerdict
 
     def gappy(name, schema, system, user):
@@ -223,11 +224,29 @@ def test_incomplete_report_is_a_draft_and_council_rechecks(cfg, tmp_path):
             out = out.model_copy(update={"report_complete": False, "gaps_in_report": ["No sector outlook."]})
         return out
 
+    assert cfg["block_incomplete_reports"] is False  # the default: every research ends with a rating
+    cfg["block_incomplete_reports"] = block
     state, runner, _ = _run(cfg, tmp_path, OfflineRunner(gappy))
     assert [c["agent"] for c in runner.calls].count("council_chair") == 2  # checked again after the follow-up
     assert state["council"]["first_verdict"]["report_complete"] is False
-    assert state["report_status"] == "draft" and "No sector outlook" in state["draft_reason"]
-    assert "DRAFT" in Path(state["paths"]["report"]).read_text(encoding="utf-8")
+    html = Path(state["paths"]["report"]).read_text(encoding="utf-8")
+    if block:
+        assert state["report_status"] == "draft" and "No sector outlook" in state["draft_reason"]
+        assert "DRAFT" in html
+        return
+    assert state["report_status"] == "final" and state["final"]["rating"] in ("BUY", "HOLD", "SELL")
+    assert state["open_gaps"] == ["No sector outlook."]
+    assert "LOWER CONFIDENCE" in html and "No sector outlook." in html and "DRAFT" not in html
+
+
+def test_a_call_with_open_gaps_is_filed_with_them(cfg, tmp_path):
+    from aladeen.report.render import log_call
+
+    state, _, _ = _run(cfg, tmp_path)
+    state["fp"].synthetic = False  # the demo company itself is never filed
+    assert state["open_gaps"]
+    row = log_call(state, cfg, "report.html")
+    assert row["rating"] and state["open_gaps"][0] in row["notes"]
 
 
 def test_complete_report_is_final(cfg, tmp_path):

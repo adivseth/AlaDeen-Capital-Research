@@ -723,7 +723,8 @@ class ResearchRun:
         return cv
 
     def _status(self) -> None:
-        """A report the council still finds incomplete is published as a draft and not logged as a call."""
+        """Every research ends with a rating. What the council still finds missing is stated on the report and beside
+        the call (``open_gaps``), unless ``block_incomplete_reports`` asks for an unrated draft instead."""
         s = self.state
         cv = (s.get("council") or {}).get("verdict") or {}
         incomplete = bool(cv) and not cv.get("report_complete", True)
@@ -740,9 +741,16 @@ class ResearchRun:
         s["report_status"] = "final"
         if gaps:
             s.update(report_status="draft", draft_reason="Verify against the primary documentation: " + "; ".join(gaps))
-        elif incomplete and self.cfg.get("block_incomplete_reports", True):
-            s.update(report_status="draft", draft_reason="The independent council found gaps that could change the call: "
-                     + "; ".join(cv.get("gaps_in_report") or ["see the council section"]))
+        elif incomplete:
+            missing = [*(cv.get("gaps_in_report") or []), *(cv.get("unresolved_material_conflicts") or [])]
+            missing = list(dict.fromkeys(missing)) or ["see the council section"]
+            if self.cfg.get("block_incomplete_reports", False):
+                s.update(report_status="draft", draft_reason="The independent council found gaps that could change the "
+                         "call: " + "; ".join(missing))
+            else:
+                s["open_gaps"] = missing
+                self.ev.log("cio", f"Rating published with {len(missing)} gap(s) the council still sees; they are stated "
+                                   "on the report.", "\n".join(missing))
         if s["report_status"] == "draft":
             if gaps or not s["fp"].synthetic:
                 s.update(decision_pending=True, final={"rating": None, "headline": "Awaiting evidence review"},

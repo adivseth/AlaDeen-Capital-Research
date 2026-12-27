@@ -7,6 +7,9 @@
   top of the report with its basis and source. New setting `conflict_policy` (`auto` by default, `ask`, `draft`)
   replaces `hold_for_owner`, which is ignored: to keep the pause, choose it again in Settings. Paused research can be
   handed to the firm with *Let the firm decide* or `aladeen resolve --auto`.
+- **Every research ends with a rating.** A report the council still finds incomplete is now rated and filed, marked
+  *lower confidence*, with the open gaps on the report and in the call log. `block_incomplete_reports` (now off by
+  default) restores the unrated draft.
 - **Fewer dead ends in the data.** Server errors are retried, and when Screener is unreachable the firm uses its own
   archived copy of the statements (at most 100 days old) and says so.
 - **Faster.** Data sources and filings are fetched in parallel, each filing is parsed once and kept,

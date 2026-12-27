@@ -112,7 +112,9 @@ Before finalising, assess whether complete and accurate research has been done. 
     # After the independent council, send its gaps back to the desks once and re-sign the decision.
     "council_followup": True,
     "council_recheck": True,  # after a follow-up that changed memos, the council reviews once more
-    "block_incomplete_reports": True,  # still incomplete after that: publish as a draft, do not log the call
+    # Still incomplete after that. Off: the call is rated, filed and published with the open gaps stated on it.
+    # On: it is published as a draft without a rating and not filed.
+    "block_incomplete_reports": False,
     # What to do with a conflict that could change the decision:
     #   auto   the evidence desk settles it from the best source it can reach, else on prudence, and discloses it
     #   ask    the research pauses until the owner rules on it (dashboard or `aladeen resolve`)

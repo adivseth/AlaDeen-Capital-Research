@@ -182,7 +182,7 @@ def test_a_council_conflict_goes_back_through_the_valuation_and_the_signature(cf
     assert state["council"]["first_verdict"]["report_complete"] is False
 
 
-def test_an_incomplete_report_stays_a_draft_if_the_chair_still_says_so(cfg, tmp_path):
+def test_gaps_the_chair_still_sees_are_stated_beside_the_rating(cfg, tmp_path):
     cfg.update(run_council=True, council_followup=False)
     agents = Agents(council=[CONFLICT], council_complete=False)
     inner = agents.responder
@@ -194,7 +194,7 @@ def test_an_incomplete_report_stays_a_draft_if_the_chair_still_says_so(cfg, tmp_
         return out
 
     state = run(cfg, tmp_path, OfflineRunner(strict))
-    assert state["report_status"] == "draft" and "No segment margins." in state["draft_reason"]
+    assert state["final"]["rating"] and state["open_gaps"] == ["No segment margins."]
 
 
 def test_a_resumed_research_replays_its_positions(cfg, tmp_path):
